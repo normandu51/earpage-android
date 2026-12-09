@@ -21,6 +21,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.deeplex.earpage.assessment.AssessmentCapability
 import com.deeplex.earpage.bridge.BridgeHost
 import com.deeplex.earpage.recorder.RecorderCapability
 import org.json.JSONObject
@@ -31,6 +32,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var bridge: BridgeHost
     private lateinit var recorder: RecorderCapability
+    private lateinit var assessment: AssessmentCapability
 
     private val micPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -94,6 +96,11 @@ class MainActivity : ComponentActivity() {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
         recorder.register()
+
+        assessment = AssessmentCapability(this, bridge) { sessionId ->
+            recorder.recordingFor(sessionId)
+        }
+        assessment.register()
 
         val root = FrameLayout(this).apply {
             addView(
@@ -207,6 +214,11 @@ class MainActivity : ComponentActivity() {
                 webView.evaluateJavascript("location.href='https://example.com/'", null)
             }, 2_000)
         }
+    }
+
+    override fun onDestroy() {
+        if (::assessment.isInitialized) assessment.dispose()
+        super.onDestroy()
     }
 
     private fun cssInsets(insets: WindowInsetsCompat): String {

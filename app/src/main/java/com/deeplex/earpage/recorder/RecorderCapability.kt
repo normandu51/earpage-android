@@ -173,6 +173,14 @@ class RecorderCapability(
         return JSONObject().put("cancelled", true)
     }
 
+    /** The completed take for a session, for the assessment capability. */
+    fun recordingFor(sessionId: String): Pair<File, Long>? {
+        val recording = lastRecording ?: return null
+        if (recording.sessionId != sessionId) return null
+        if (!recording.file.exists() || recording.file.length() == 0L) return null
+        return recording.file to recording.durationMs
+    }
+
     private fun stopInternal(): RecordingResult {
         val media = recorder ?: throw BridgeException("NO_ACTIVE_RECORDING", "No recording is in progress")
         val file = outputFile
