@@ -11,3 +11,5 @@ local.properties
 .kotlin/
 .DS_Store
 **.DS_Store
+.android-home/
+.gradle-home/

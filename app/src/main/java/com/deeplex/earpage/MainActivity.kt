@@ -3,7 +3,9 @@ package com.deeplex.earpage
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
@@ -37,6 +39,14 @@ class MainActivity : ComponentActivity() {
     private val micPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (::recorder.isInitialized) recorder.onPermissionResult(granted)
+        }
+
+    private val localNetworkPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                Log.w(TAG, "local network permission denied; LAN media/token requests may fail")
+            }
+            if (!isFinishing && !isDestroyed) loadApp()
         }
 
     private var loaded = false
@@ -145,7 +155,12 @@ class MainActivity : ComponentActivity() {
             loaded = true
             safeAreaJson = json
             installHostInterface(json)
-            loadApp()
+            if (needsLocalNetworkPermission()) {
+                Log.i(TAG, "requesting ACCESS_LOCAL_NETWORK for the local development servers")
+                localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+            } else {
+                loadApp()
+            }
             return
         }
         if (json == safeAreaJson) return
@@ -188,6 +203,12 @@ class MainActivity : ComponentActivity() {
         }
         Log.i(TAG, "host interface installed env=$env")
     }
+
+    private fun needsLocalNetworkPermission(): Boolean =
+        Build.VERSION.SDK_INT >= 37 &&
+            isDebuggable() &&
+            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) !=
+            PackageManager.PERMISSION_GRANTED
 
     private fun loadApp() {
         Log.i(TAG, "loading ${APP_BASE_URL}index.html")

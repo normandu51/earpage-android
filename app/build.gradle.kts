@@ -3,6 +3,8 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val assessmentTokenUrl = providers.gradleProperty("earpage.assessmentTokenUrl").orElse("")
+
 android {
     namespace = "com.deeplex.earpage"
     compileSdk {
@@ -17,6 +19,7 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "ASSESSMENT_TOKEN_URL", "\"${assessmentTokenUrl.get()}\"")
     }
 
     splits {
@@ -42,6 +45,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -55,7 +59,9 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.webkit)
-    implementation(libs.vosk.android)
+    implementation(files("libs/qcloud-soe-release-v2.0.10_8f3257c.aar"))
+    implementation("com.google.code.gson:gson:2.8.5")
+    implementation("com.squareup.okhttp3:okhttp:4.2.2")
     testImplementation(libs.junit)
     testImplementation("org.json:json:20240303")
     androidTestImplementation(platform(libs.androidx.compose.bom))

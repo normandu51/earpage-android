@@ -1,44 +1,43 @@
 package com.deeplex.earpage.assessment
 
-import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.ParcelFileDescriptor
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.util.Log
-import androidx.core.content.ContextCompat
+import com.deeplex.earpage.BuildConfig
 import com.deeplex.earpage.bridge.BridgeException
 import com.deeplex.earpage.bridge.BridgeHost
+import com.tencent.cloud.soe.TAIOralController
+import com.tencent.cloud.soe.entity.ClientException
+import com.tencent.cloud.soe.entity.HttpParameterKey
+import com.tencent.cloud.soe.entity.OralEvaluationRequest
+import com.tencent.cloud.soe.entity.ServerException
+import com.tencent.cloud.soe.entity.TAIConfig
+import com.tencent.cloud.soe.listener.TAIListener
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
+import java.util.TreeMap
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * On-device speech assessment for a completed sentence take.
+ * Cloud pronunciation assessment for a completed sentence take.
  *
- * The page names a take by its recording session; this capability asks the
- * recorder for that file and decodes it to 16 kHz mono PCM. It uses the
- * platform on-device recognizer when available and a bundled Vosk model
- * otherwise, so Android markets without GMS still get a real rating. Only the
- * transcript and timing cross the bridge — the page never sees the audio and
- * nothing is uploaded.
+ * The page names a take by its recording session; the native host decodes it to
+ * 16 kHz mono PCM, obtains short-lived Tencent credentials from the configured
+ * token service, and runs Tencent SOE in recording mode. Audio leaves the device
+ * only when the page passed explicit consent for this take. The page never sees
+ * credentials or audio.
  */
 @Suppress("InlinedApi", "NewApi")
 class AssessmentCapability(
@@ -47,12 +46,13 @@ class AssessmentCapability(
     private val recordingProvider: (String) -> Pair<File, Long>?,
 ) {
     private val handler = Handler(Looper.getMainLooper())
-    private var recognizer: SpeechRecognizer? = null
     private var completion: ((Any?, BridgeException?) -> Unit)? = null
     private var timeoutRunnable: Runnable? = null
-    private var audioSource: ParcelFileDescriptor? = null
-    private var decodeThread: Thread? = null
-    private var bundledThread: Thread? = null
+    private var controller: TAIOralController? = null
+    private var listener: TAIListener? = null
+    private var workerThread: Thread? = null
+    private val tokenLock = Any()
+    private var tokenCache: TokenCredentials? = null
 
     @Volatile
     private var generation = 0
@@ -61,17 +61,29 @@ class AssessmentCapability(
     private var decodeCancelled = false
 
     @Volatile
-    private var speechStartMs: Int? = null
+    private var providerResult: JSONObject? = null
 
     @Volatile
-    private var speechEndMs: Int? = null
+    private var providerDurationMs: Long = 0
 
-    private val modelLock = Any()
-    private var voskModel: Model? = null
+    @Volatile
+    private var providerSpeechStartMs: Int? = null
+
+    @Volatile
+    private var providerSpeechEndMs: Int? = null
+
+    private data class TokenCredentials(
+        val appId: String,
+        val secretId: String,
+        val secretKey: String,
+        val token: String,
+        val expiredTime: Long,
+    )
 
     fun register() {
         bridge.register("assessment.isAvailable") { params -> availability(params) }
-        // Android has no separate speech grant; the recorder owns RECORD_AUDIO.
+        // The recorder owns microphone authorization. Assessment itself has no
+        // separate speech-recognition authorization.
         bridge.register("assessment.requestPermission") { _ ->
             JSONObject().put("permission", "granted")
         }
@@ -82,18 +94,9 @@ class AssessmentCapability(
 
     /** Discards any work in progress; called when the activity goes away. */
     fun dispose() {
-        val running = bundledThread
         resetForNewRequest()
         cleanup()
-        runCatching { running?.join(1_000) }
-        // Do not close the model under a live native recognizer; process death
-        // reclaims it instead.
-        if (running?.isAlive != true) {
-            synchronized(modelLock) {
-                runCatching { voskModel?.close() }
-                voskModel = null
-            }
-        }
+        runCatching { workerThread?.join(1_000) }
     }
 
     // MARK: - Availability
@@ -102,30 +105,20 @@ class AssessmentCapability(
         val language = params?.optString("language", DEFAULT_LANGUAGE)
             ?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_LANGUAGE
-        val engine = selectAssessmentEngine(platformEngineAvailable(), bundledEngineAvailable())
-        val permission = if (hasMicrophonePermission()) "granted" else "undetermined"
+        val configured = BuildConfig.ASSESSMENT_TOKEN_URL.isNotBlank()
 
         return JSONObject()
-            .put("available", engine != AssessmentEngine.NONE)
-            .put("onDevice", engine != AssessmentEngine.NONE)
-            .put("engine", assessmentEngineName(engine))
+            .put("available", configured)
+            .put("onDevice", false)
+            .put("engine", if (configured) "tencent-soe" else "")
             .put("language", language)
-            .put("permission", permission)
+            .put("permission", "granted")
             .apply {
-                if (engine == AssessmentEngine.NONE) put("reason", "no_assessment_engine")
+                if (!configured) put("reason", "cloud_not_configured")
             }
     }
 
-    private fun platformEngineAvailable(): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
-
-    private fun bundledEngineAvailable(): Boolean =
-        runCatching {
-            context.assets.list(MODEL_ASSET_DIR)?.contains(MODEL_ZIP) == true
-        }.getOrDefault(false)
-
-    // MARK: - Transcription
+    // MARK: - Assessment
 
     private fun transcribe(
         params: JSONObject?,
@@ -137,21 +130,28 @@ class AssessmentCapability(
             complete(null, BridgeException("INVALID_REQUEST", "A recording sessionId is required"))
             return
         }
-        val hasText = params.optString("text", "").trim().isNotEmpty()
-        if (!hasText) {
+        val text = params?.optString("text", "").orEmpty()
+        if (text.trim().isEmpty()) {
             complete(null, BridgeException("INVALID_REQUEST", "The expected sentence text is required"))
             return
         }
-        if (!hasMicrophonePermission()) {
-            complete(null, BridgeException("SPEECH_PERMISSION_DENIED", "Microphone permission is required"))
-            return
-        }
-
-        val engine = selectAssessmentEngine(platformEngineAvailable(), bundledEngineAvailable())
-        if (engine == AssessmentEngine.NONE) {
+        if (params?.optBoolean("consent", false) != true) {
             complete(
                 null,
-                BridgeException("ASSESSMENT_UNSUPPORTED", "No on-device assessment engine is available"),
+                BridgeException(
+                    "ASSESSMENT_CONSENT_REQUIRED",
+                    "Consent is required before the take can be uploaded for assessment",
+                ),
+            )
+            return
+        }
+        if (BuildConfig.ASSESSMENT_TOKEN_URL.isBlank()) {
+            complete(
+                null,
+                BridgeException(
+                    "ASSESSMENT_CLOUD_NOT_CONFIGURED",
+                    "The cloud assessment service is not configured",
+                ),
             )
             return
         }
@@ -168,19 +168,6 @@ class AssessmentCapability(
             return
         }
         val (file, durationMs) = recording
-        val language = params.optString("language", DEFAULT_LANGUAGE)
-            .takeIf { it.isNotEmpty() } ?: DEFAULT_LANGUAGE
-        if (engine == AssessmentEngine.BUNDLED && !language.equals(DEFAULT_LANGUAGE, ignoreCase = true)) {
-            complete(
-                null,
-                BridgeException(
-                    "ASSESSMENT_UNSUPPORTED",
-                    "The bundled assessment engine only supports US English",
-                ),
-            )
-            return
-        }
-
         val format = readAudioFormat(file)
         if (format == null) {
             complete(
@@ -189,339 +176,327 @@ class AssessmentCapability(
             )
             return
         }
+        val language = params.optString("language", DEFAULT_LANGUAGE)
+            .takeIf { it.isNotEmpty() } ?: DEFAULT_LANGUAGE
 
-        // The expected sentence is validated but not used to bias recognition:
-        // biasing would make the recognizer hear words the learner did not say.
         resetForNewRequest()
         completion = complete
-        Log.i(TAG, "assessment engine=${assessmentEngineName(engine)}")
-        when (engine) {
-            AssessmentEngine.PLATFORM -> startPlatformRecognition(
-                file,
-                durationMs,
-                format.first,
-                format.second,
-                language,
-                generation,
-            )
-
-            AssessmentEngine.BUNDLED -> startBundledRecognition(
-                file,
-                durationMs,
-                format.first,
-                format.second,
-                generation,
-            )
-
-            AssessmentEngine.NONE -> Unit
-        }
-    }
-
-    // MARK: - Platform recognizer
-
-    private fun startPlatformRecognition(
-        file: File,
-        durationMs: Long,
-        sampleRate: Int,
-        channels: Int,
-        language: String,
-        requestGeneration: Int,
-    ) {
-        speechStartMs = null
-        speechEndMs = null
-        decodeCancelled = false
-
-        val fallback = { fallbackToBundled(file, durationMs, sampleRate, channels, language) }
-
-        val pipe = try {
-            ParcelFileDescriptor.createPipe()
-        } catch (error: Exception) {
-            fallback()
-            return
-        }
-        val read = pipe[0]
-        val write = pipe[1]
-        audioSource = read
-
-        val created = try {
-            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-        } catch (error: Exception) {
-            runCatching { read.close() }
-            runCatching { write.close() }
-            audioSource = null
-            fallback()
-            return
-        }
-        recognizer = created
-        created.setRecognitionListener(
-            platformListener(requestGeneration, durationMs, language, fallback)
-        )
-
-        decodeThread = Thread(
-            { decode(file, write, sampleRate, channels, requestGeneration) },
-            "earpage-assessment-decode",
-        ).apply { start() }
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, read)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, TARGET_SAMPLE_RATE)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-        }
-        try {
-            created.startListening(intent)
-        } catch (error: Exception) {
-            fallback()
-            return
-        }
-
-        scheduleTimeout(requestGeneration)
-    }
-
-    private fun platformListener(
-        requestGeneration: Int,
-        durationMs: Long,
-        language: String,
-        fallback: () -> Unit,
-    ): RecognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = Unit
-        override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
-        override fun onBufferReceived(buffer: ByteArray?) = Unit
-        override fun onEndOfSpeech() = Unit
-        override fun onEvent(eventType: Int, params: Bundle?) = Unit
-        override fun onPartialResults(partialResults: Bundle?) = Unit
-
-        override fun onResults(results: Bundle?) {
-            if (requestGeneration != generation) return
-            val transcript = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                .orEmpty()
-            val payload = JSONObject()
-                .put("transcript", transcript)
-                .put("audioDurationMs", durationMs)
-                .put("onDevice", true)
-                .put("engine", "android-speech")
-            val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
-            if (scores != null && scores.isNotEmpty()) {
-                payload.put("confidence", scores.average())
-            }
-            speechStartMs?.let { payload.put("speechStartMs", it) }
-            speechEndMs?.let { payload.put("speechEndMs", it) }
-            settle(payload, null)
-            cleanup()
-        }
-
-        override fun onError(error: Int) {
-            if (requestGeneration != generation) return
-            when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                    val payload = JSONObject()
-                        .put("transcript", "")
-                        .put("audioDurationMs", durationMs)
-                        .put("onDevice", true)
-                        .put("engine", "android-speech")
-                    speechStartMs?.let { payload.put("speechStartMs", it) }
-                    speechEndMs?.let { payload.put("speechEndMs", it) }
-                    settle(payload, null)
-                    cleanup()
-                }
-
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                    settle(
-                        null,
-                        BridgeException("SPEECH_PERMISSION_DENIED", "Microphone permission is required"),
-                    )
-                    cleanup()
-                }
-
-                // The service exists but cannot handle this language; the
-                // bundled English model may still be able to assess the take.
-                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> fallback()
-
-                else -> {
-                    settle(
-                        null,
-                        BridgeException(
-                            "RECOGNITION_FAILED",
-                            "Speech recognition failed (${errorName(error)})",
-                        ),
-                    )
-                    cleanup()
-                }
-            }
-        }
-    }
-
-    private fun fallbackToBundled(
-        file: File,
-        durationMs: Long,
-        sampleRate: Int,
-        channels: Int,
-        language: String,
-    ) {
-        if (completion == null) return
-        if (!canFallbackToBundled(language, bundledEngineAvailable())) {
-            settle(
-                null,
-                BridgeException("ASSESSMENT_UNSUPPORTED", "On-device assessment is not available"),
-            )
-            cleanup()
-            return
-        }
-
-        // Stop the platform attempt and invalidate its late callbacks before
-        // starting the bundled engine.
-        cleanup()
         generation += 1
-        Log.i(TAG, "platform assessment fell back to bundled")
-        startBundledRecognition(file, durationMs, sampleRate, channels, generation)
-    }
-
-    // MARK: - Bundled Vosk engine
-
-    private fun startBundledRecognition(
-        file: File,
-        durationMs: Long,
-        sampleRate: Int,
-        channels: Int,
-        requestGeneration: Int,
-    ) {
-        speechStartMs = null
-        speechEndMs = null
+        val requestGeneration = generation
         decodeCancelled = false
-        Log.i(TAG, "bundled assessment started")
+        providerResult = null
+        providerDurationMs = durationMs
+        providerSpeechStartMs = null
+        providerSpeechEndMs = null
+        Log.i(TAG, "assessment engine=tencent-soe")
 
-        val thread = Thread({
+        val worker = Thread({
             try {
-                val model = ensureVoskModel()
-                val decoded = decodeToPcm(file, sampleRate, channels, requestGeneration)
-                    ?: throw IllegalStateException("The take could not be decoded")
+                val decoded = decodeToPcm(file, format.first, format.second, requestGeneration)
                 if (requestGeneration != generation || decodeCancelled) return@Thread
-
-                val transcript = recognizeWithVosk(model, decoded.pcm, requestGeneration)
-                if (requestGeneration != generation || decodeCancelled) return@Thread
-
-                val payload = JSONObject()
-                    .put("transcript", transcript.text)
-                    .put("audioDurationMs", durationMs)
-                    .put("onDevice", true)
-                    .put("engine", "vosk")
-                decoded.speechStartMs?.let { payload.put("speechStartMs", it) }
-                decoded.speechEndMs?.let { payload.put("speechEndMs", it) }
-                if (transcript.words.isNotEmpty()) {
-                    val words = JSONArray()
-                    transcript.words.forEach { word ->
-                        words.put(
-                            JSONObject()
-                                .put("text", word.text)
-                                .put("startMs", word.startMs)
-                                .put("endMs", word.endMs)
-                                .apply { word.confidence?.let { put("confidence", it) } }
-                        )
-                    }
-                    payload.put("words", words)
+                if (decoded == null) {
+                    throw IllegalStateException("The take could not be decoded")
                 }
+                providerSpeechStartMs = decoded.speechStartMs
+                providerSpeechEndMs = decoded.speechEndMs
+                val credentials = fetchToken()
+                if (requestGeneration != generation || decodeCancelled) return@Thread
 
                 handler.post {
-                    if (requestGeneration != generation) return@post
-                    settle(payload, null)
-                    cleanup()
+                    if (requestGeneration != generation || completion == null) return@post
+                    startSoeAssessment(
+                        text,
+                        language,
+                        decoded.pcm,
+                        credentials,
+                        requestGeneration,
+                    )
                 }
             } catch (error: Exception) {
                 if (requestGeneration != generation || decodeCancelled) return@Thread
+                val code = when (error) {
+                    is BridgeException -> error.code
+                    is java.io.IOException -> "ASSESSMENT_PROVIDER_UNAVAILABLE"
+                    else -> "ASSESSMENT_PROVIDER_FAILED"
+                }
                 handler.post {
                     if (requestGeneration != generation) return@post
                     settle(
                         null,
-                        BridgeException(
-                            "RECOGNITION_FAILED",
-                            error.message ?: "The bundled assessment engine failed",
-                        ),
+                        BridgeException(code, error.message ?: "Cloud assessment failed"),
                     )
                     cleanup()
                 }
             }
-        }, "earpage-assessment-vosk")
+        }, "earpage-assessment-cloud")
 
-        bundledThread = thread
-        thread.start()
+        workerThread = worker
+        worker.start()
         scheduleTimeout(requestGeneration)
     }
 
-    private fun ensureVoskModel(): Model = synchronized(modelLock) {
-        voskModel?.let { return it }
-
-        val root = File(context.filesDir, MODEL_STORE_DIR)
-        val marker = File(root, MODEL_MARKER)
-        val modelDir = File(root, MODEL_DIR_NAME)
-        val ready = marker.isFile &&
-            marker.readText().trim() == MODEL_VERSION &&
-            File(modelDir, "am/final.mdl").isFile
-
-        if (!ready) {
-            root.deleteRecursively()
-            if (!root.mkdirs() && !root.isDirectory) {
-                throw IllegalStateException("Could not create the model directory")
-            }
-            extractModel(root)
-            if (!File(modelDir, "am/final.mdl").isFile) {
-                throw IllegalStateException("The bundled model is incomplete")
-            }
-            marker.writeText(MODEL_VERSION)
-        }
-
-        val model = try {
-            Model(modelDir.absolutePath)
-        } catch (error: Exception) {
-            root.deleteRecursively()
-            throw error
-        }
-        voskModel = model
-        Log.i(TAG, "bundled assessment model ready at ${modelDir.absolutePath}")
-        model
-    }
-
-    private fun extractModel(root: File) {
-        context.assets.open("$MODEL_ASSET_DIR/$MODEL_ZIP").use { input ->
-            extractModelArchive(input, root)
-        }
-    }
-
-    private fun recognizeWithVosk(
-        model: Model,
+    private fun startSoeAssessment(
+        text: String,
+        language: String,
         pcm: ByteArray,
+        credentials: TokenCredentials,
         requestGeneration: Int,
-    ): VoskTranscript {
-        val recognizer = Recognizer(model, TARGET_SAMPLE_RATE.toFloat())
-        try {
-            recognizer.setWords(true)
-            val segments = ArrayList<VoskSegment>()
-            var offset = 0
-            while (offset < pcm.size) {
-                if (decodeCancelled || requestGeneration != generation) {
-                    return VoskTranscript("", emptyList())
-                }
-                val size = minOf(VOSK_CHUNK_BYTES, pcm.size - offset)
-                val chunk = pcm.copyOfRange(offset, offset + size)
-                if (recognizer.acceptWaveForm(chunk, size)) {
-                    segments.add(parseVoskSegment(recognizer.result))
-                }
-                offset += size
+    ) {
+        val appId = credentials.appId.toIntOrNull()
+        if (appId == null) {
+            settle(null, BridgeException("ASSESSMENT_CREDENTIALS_FAILED", "The assessment AppID is invalid"))
+            cleanup()
+            return
+        }
+
+        val apiParams = TreeMap<String, Any>()
+        apiParams[HttpParameterKey.SERVER_ENGINE_TYPE] =
+            if (language.lowercase().startsWith("zh")) "16k_zh" else "16k_en"
+        apiParams[HttpParameterKey.EVAL_MODE] =
+            if (wordCount(text) > SENTENCE_MODE_MAX_WORDS) 2 else 1
+        apiParams[HttpParameterKey.TEXT_MODE] = 0
+        apiParams[HttpParameterKey.SCORE_COEFF] = "1.0"
+        apiParams[HttpParameterKey.SENTENCE_INFO_ENABLED] = 0
+        apiParams[HttpParameterKey.VOICE_FORMAT] = 0
+        apiParams[HttpParameterKey.REF_TEXT] = text
+        apiParams[HttpParameterKey.REC_MODE] = 1
+
+        val config = try {
+            TAIConfig.Builder()
+                .appID(appId)
+                .secretID(credentials.secretId)
+                .secretKey(credentials.secretKey)
+                .token(credentials.token)
+                .apiParams(apiParams)
+                .recordAudioData(pcm)
+                .build()
+        } catch (error: Exception) {
+            settle(null, BridgeException("ASSESSMENT_PROVIDER_FAILED", "The assessment configuration failed"))
+            cleanup()
+            return
+        }
+
+        val created = try {
+            TAIOralController(config)
+        } catch (error: Exception) {
+            settle(null, BridgeException("ASSESSMENT_PROVIDER_FAILED", "The assessment engine could not start"))
+            cleanup()
+            return
+        }
+        controller = created
+
+        val callback = object : TAIListener {
+            override fun onMessage(msg: String) {
+                updateProviderResult(msg)
             }
-            segments.add(parseVoskSegment(recognizer.finalResult))
-            return VoskTranscript(
-                text = joinVoskTexts(segments.map { it.text }),
-                words = segments.flatMap { it.words },
+
+            override fun onVad() = Unit
+
+            override fun onFinish(msg: String) {
+                updateProviderResult(msg)
+                handler.post {
+                    if (requestGeneration != generation) return@post
+                    val payload = providerResult
+                    if (payload == null) {
+                        settle(
+                            null,
+                            BridgeException(
+                                "ASSESSMENT_PROVIDER_FAILED",
+                                "The cloud assessment returned no result",
+                            ),
+                        )
+                    } else {
+                        settle(payload, null)
+                    }
+                    cleanup()
+                }
+            }
+
+            override fun onError(
+                request: OralEvaluationRequest?,
+                clientException: ClientException?,
+                serverException: ServerException?,
+                response: String?,
+            ) {
+                val detail = clientException?.message ?: serverException?.message ?: "provider error"
+                Log.w(TAG, "assessment provider error: $detail")
+                handler.post {
+                    if (requestGeneration != generation) return@post
+                    settle(
+                        null,
+                        BridgeException("ASSESSMENT_PROVIDER_FAILED", "The cloud assessment failed"),
+                    )
+                    cleanup()
+                }
+            }
+
+            override fun onVolumeDb(volumeDb: Float) = Unit
+        }
+        listener = callback
+
+        try {
+            created.startOralEvaluation(callback)
+        } catch (error: Exception) {
+            settle(null, BridgeException("ASSESSMENT_PROVIDER_FAILED", "The assessment engine could not start"))
+            cleanup()
+        }
+    }
+
+    private fun updateProviderResult(message: String?) {
+        val parsed = parseProviderResult(message, providerDurationMs) ?: return
+        providerResult = parsed
+    }
+
+    private fun parseProviderResult(message: String?, durationMs: Long): JSONObject? {
+        if (message.isNullOrBlank()) return null
+        val root = runCatching { JSONObject(message) }.getOrNull() ?: return null
+        if (root.optInt("code", 0) != 0) return null
+        val result = root.optJSONObject("result") ?: return null
+
+        val suggested = numberField(result, "SuggestedScore", "suggestedScore") ?: return null
+        val accuracy = numberField(result, "PronAccuracy", "pronAccuracy") ?: return null
+        val fluency = numberField(result, "PronFluency", "pronFluency") ?: return null
+        val completion = numberField(result, "PronCompletion", "pronCompletion") ?: return null
+
+        val recognizedWords = ArrayList<String>()
+        val words = JSONArray()
+        val rawWords = result.optJSONArray("Words")
+        if (rawWords != null) {
+            for (index in 0 until rawWords.length()) {
+                val raw = rawWords.optJSONObject(index) ?: continue
+                val word = raw.optString("Word", "")
+                val reference = raw.optString("ReferenceWord", "")
+                if (word.isEmpty() && reference.isEmpty()) continue
+                if (word.isNotEmpty()) recognizedWords.add(word)
+
+                val matchTag = raw.optInt("MatchTag", -1)
+                val wordJson = JSONObject()
+                    .put("text", word)
+                    .put("startMs", raw.optInt("MemBeginTime", 0))
+                    .put("endMs", raw.optInt("MemEndTime", 0))
+                if (reference.isNotEmpty()) wordJson.put("referenceWord", reference)
+                if (matchTag in 0..4) wordJson.put("matchTag", matchTag)
+                if (raw.has("PronAccuracy")) wordJson.put("accuracy", raw.optDouble("PronAccuracy"))
+                if (raw.has("PronFluency")) wordJson.put("fluency", raw.optDouble("PronFluency"))
+                if (raw.has("PronCompletion")) wordJson.put("completion", raw.optDouble("PronCompletion"))
+                words.put(wordJson)
+            }
+        }
+
+        val payload = JSONObject()
+            .put("transcript", recognizedWords.joinToString(" "))
+            .put("scores", JSONObject()
+                .put("suggested", suggested)
+                .put("accuracy", accuracy)
+                .put("fluency", fluency)
+                .put("completion", completion))
+            .put("audioDurationMs", durationMs)
+            .put("onDevice", false)
+            .put("engine", "tencent-soe")
+        if (words.length() > 0) payload.put("words", words)
+        providerSpeechStartMs?.let { payload.put("speechStartMs", it) }
+        providerSpeechEndMs?.let { payload.put("speechEndMs", it) }
+        return payload
+    }
+
+    private fun numberField(source: JSONObject, upper: String, lower: String): Double? {
+        val key = when {
+            source.has(upper) -> upper
+            source.has(lower) -> lower
+            else -> return null
+        }
+        val value = source.optDouble(key)
+        return if (value.isFinite()) value else null
+    }
+
+    // MARK: - Token service
+
+    private fun fetchToken(): TokenCredentials {
+        val nowSeconds = System.currentTimeMillis() / 1_000
+        tokenCache?.let { cached ->
+            if (cached.expiredTime > nowSeconds + TOKEN_REFRESH_SKEW_SECONDS) return cached
+        }
+        synchronized(tokenLock) {
+            tokenCache?.let { cached ->
+                if (cached.expiredTime > System.currentTimeMillis() / 1_000 + TOKEN_REFRESH_SKEW_SECONDS) {
+                    return cached
+                }
+            }
+
+            val url = BuildConfig.ASSESSMENT_TOKEN_URL
+            if (url.isBlank()) {
+                throw BridgeException(
+                    "ASSESSMENT_CLOUD_NOT_CONFIGURED",
+                    "The cloud assessment service is not configured",
+                )
+            }
+
+            val client = OkHttpClient.Builder()
+                .connectTimeout(TOKEN_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(TOKEN_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .build()
+            val request = Request.Builder()
+                .url(url)
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val body = try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw BridgeException(
+                            "ASSESSMENT_CREDENTIALS_FAILED",
+                            "The assessment token service returned ${response.code}",
+                        )
+                    }
+                    response.body?.string()
+                        ?: throw BridgeException(
+                            "ASSESSMENT_CREDENTIALS_FAILED",
+                            "The assessment token service returned no body",
+                        )
+                }
+            } catch (error: BridgeException) {
+                throw error
+            } catch (error: Exception) {
+                throw BridgeException(
+                    "ASSESSMENT_PROVIDER_UNAVAILABLE",
+                    "The assessment token service is unreachable",
+                )
+            }
+
+            var json = runCatching { JSONObject(body) }.getOrNull()
+                ?: throw BridgeException(
+                    "ASSESSMENT_CREDENTIALS_FAILED",
+                    "The assessment token service returned invalid JSON",
+                )
+            // API Gateway may pass the function's {statusCode, body} response
+            // through as the body; accept that shape for local/dev setups.
+            if (!json.has("appId") && json.optString("body").isNotEmpty()) {
+                json = runCatching { JSONObject(json.optString("body")) }.getOrNull()
+                    ?: throw BridgeException(
+                        "ASSESSMENT_CREDENTIALS_FAILED",
+                        "The assessment token service returned invalid JSON",
+                    )
+            }
+            val credentials = TokenCredentials(
+                appId = json.optString("appId", ""),
+                secretId = json.optString("secretId", ""),
+                secretKey = json.optString("secretKey", ""),
+                token = json.optString("token", ""),
+                expiredTime = json.optLong("expiredTime", 0),
             )
-        } finally {
-            runCatching { recognizer.close() }
+            if (
+                credentials.appId.isEmpty() ||
+                credentials.secretId.isEmpty() ||
+                credentials.secretKey.isEmpty() ||
+                credentials.token.isEmpty() ||
+                credentials.expiredTime <= System.currentTimeMillis() / 1_000
+            ) {
+                throw BridgeException(
+                    "ASSESSMENT_CREDENTIALS_FAILED",
+                    "The assessment token service returned unusable credentials",
+                )
+            }
+            tokenCache = credentials
+            return credentials
         }
     }
 
@@ -554,7 +529,7 @@ class AssessmentCapability(
         }
     }
 
-    /** Decodes the take once for either engine: 16 kHz mono PCM plus its span. */
+    /** Decodes the take to 16 kHz mono PCM plus its speech span. */
     private fun decodeToPcm(
         file: File,
         sampleRate: Int,
@@ -591,24 +566,12 @@ class AssessmentCapability(
                     if (inputIndex >= 0) {
                         val buffer = codec.getInputBuffer(inputIndex)
                         if (buffer == null) {
-                            codec.queueInputBuffer(
-                                inputIndex,
-                                0,
-                                0,
-                                0,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                            )
+                            codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
                             val size = extractor.readSampleData(buffer, 0)
                             if (size < 0) {
-                                codec.queueInputBuffer(
-                                    inputIndex,
-                                    0,
-                                    0,
-                                    0,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                                )
+                                codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
                             } else {
                                 codec.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
@@ -648,46 +611,10 @@ class AssessmentCapability(
         }
     }
 
-    /** Feeds the platform recognizer's pipe from the decoded PCM. */
-    private fun decode(
-        file: File,
-        output: ParcelFileDescriptor,
-        sampleRate: Int,
-        channels: Int,
-        requestGeneration: Int,
-    ) {
-        val outputStream = try {
-            FileOutputStream(output.fileDescriptor)
-        } catch (error: Exception) {
-            Log.w(TAG, "could not open the PCM pipe", error)
-            runCatching { output.close() }
-            return
-        }
-
-        try {
-            val decoded = decodeToPcm(file, sampleRate, channels, requestGeneration) ?: return
-            speechStartMs = decoded.speechStartMs
-            speechEndMs = decoded.speechEndMs
-
-            var offset = 0
-            while (offset < decoded.pcm.size) {
-                if (decodeCancelled || requestGeneration != generation) return
-                val chunk = minOf(16 * 1_024, decoded.pcm.size - offset)
-                outputStream.write(decoded.pcm, offset, chunk)
-                offset += chunk
-            }
-        } catch (error: Exception) {
-            if (!decodeCancelled) Log.w(TAG, "assessment pipe write failed", error)
-        } finally {
-            runCatching { outputStream.close() }
-            runCatching { output.close() }
-        }
-    }
-
     /**
      * Converts the decoder's PCM to 16 kHz mono 16-bit little-endian, the input
-     * both engines are told to expect. Linear interpolation is enough for
-     * speech recognition and avoids a resampler dependency.
+     * Tencent SOE expects. Linear interpolation is enough for speech assessment
+     * and avoids a resampler dependency.
      */
     private fun resampleTo16kMono(pcm: ByteArray, sampleRate: Int, channels: Int): ByteArray {
         if (pcm.size < 2 || sampleRate <= 0 || channels <= 0) return ByteArray(0)
@@ -765,14 +692,16 @@ class AssessmentCapability(
         return (first * FRAME_MS) to ((last + 1) * FRAME_MS)
     }
 
+    private fun wordCount(text: String): Int =
+        text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+
     // MARK: - Lifecycle
 
     private fun resetForNewRequest() {
         generation += 1
-        speechStartMs = null
-        speechEndMs = null
         val pending = completion
         completion = null
+        providerResult = null
         if (pending != null) {
             timeoutRunnable?.let { handler.removeCallbacks(it) }
             timeoutRunnable = null
@@ -798,44 +727,24 @@ class AssessmentCapability(
             if (requestGeneration != generation || completion == null) return@Runnable
             settle(
                 null,
-                BridgeException("RECOGNITION_FAILED", "Speech recognition timed out"),
+                BridgeException("RECOGNITION_FAILED", "Cloud assessment timed out"),
             )
             cleanup()
         }
         timeoutRunnable = timeout
-        handler.postDelayed(timeout, RECOGNITION_TIMEOUT_MS)
+        handler.postDelayed(timeout, ASSESSMENT_TIMEOUT_MS)
     }
 
     private fun cleanup() {
         decodeCancelled = true
         timeoutRunnable?.let { handler.removeCallbacks(it) }
         timeoutRunnable = null
-        runCatching { recognizer?.cancel() }
-        runCatching { recognizer?.destroy() }
-        recognizer = null
-        runCatching { audioSource?.close() }
-        audioSource = null
-        decodeThread?.interrupt()
-        decodeThread = null
-        bundledThread?.interrupt()
-        bundledThread = null
-    }
-
-    private fun hasMicrophonePermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-
-    private fun errorName(error: Int): String = when (error) {
-        SpeechRecognizer.ERROR_AUDIO -> "audio"
-        SpeechRecognizer.ERROR_CLIENT -> "client"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "permissions"
-        SpeechRecognizer.ERROR_NETWORK -> "network"
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network_timeout"
-        SpeechRecognizer.ERROR_NO_MATCH -> "no_match"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer_busy"
-        SpeechRecognizer.ERROR_SERVER -> "server"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "speech_timeout"
-        else -> "error_$error"
+        listener = null
+        runCatching { controller?.cancelOralEvaluation() }
+        runCatching { controller?.release() }
+        controller = null
+        workerThread?.interrupt()
+        workerThread = null
     }
 
     private companion object {
@@ -844,13 +753,11 @@ class AssessmentCapability(
         const val FRAME_MS = 20
         const val TARGET_SAMPLE_RATE = 16_000
         const val DEQUEUE_TIMEOUT_US = 10_000L
-        const val RECOGNITION_TIMEOUT_MS = 55_000L
-        const val VOSK_CHUNK_BYTES = 8 * 1_024
-        const val MODEL_ASSET_DIR = "models"
-        const val MODEL_ZIP = "vosk-model-small-en-us-0.15.zip"
-        const val MODEL_DIR_NAME = "vosk-model-small-en-us-0.15"
-        const val MODEL_STORE_DIR = "assessment-model"
-        const val MODEL_MARKER = ".ready"
-        const val MODEL_VERSION = "vosk-model-small-en-us-0.15:0.15"
+        const val ASSESSMENT_TIMEOUT_MS = 115_000L
+        const val SENTENCE_MODE_MAX_WORDS = 30
+        const val TOKEN_REFRESH_SKEW_SECONDS = 60L
+        const val TOKEN_CONNECT_TIMEOUT_SECONDS = 10L
+        const val TOKEN_READ_TIMEOUT_SECONDS = 10L
+        val JSON_MEDIA_TYPE = "application/json".toMediaType()
     }
 }

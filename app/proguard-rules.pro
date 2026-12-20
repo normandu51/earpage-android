@@ -1,6 +1,8 @@
-# Vosk reaches its native library through JNA, including reflective access.
--keep class org.vosk.** { *; }
--keep class com.sun.jna.** { *; }
--keepclassmembers class * extends com.sun.jna.** { *; }
--dontwarn java.awt.**
--dontwarn javax.swing.**
+# Tencent Cloud SOE SDK and its OkHttp/Gson dependencies are reflective.
+-keep class com.tencent.cloud.soe.** { *; }
+-keep class com.google.gson.** { *; }
+-keep class okhttp3.** { *; }
+-keep class okio.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn com.google.gson.**

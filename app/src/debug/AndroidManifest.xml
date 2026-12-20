@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Debug builds only: allow the http:// development media server. Release builds do not set this. -->
-    <application android:networkSecurityConfig="@xml/network_security_config" />
+    <!-- Android 17+ gates local-network requests behind a runtime permission.
+         The debug app uses the Mac's LAN media/token servers. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
+    <!-- Debug builds may talk to the HTTP local token server. Release builds
+         keep the platform default (no cleartext traffic). -->
+    <application android:usesCleartextTraffic="true" />
 </manifest>
